@@ -62,6 +62,8 @@ class CPU {
   pop() { this.sp = (this.sp + 1) & 0xFF; return this.rd(0x100 | this.sp); }
   nz(v) { this.z = v === 0 ? 1 : 0; this.n = v >> 7; return v; }
   getP() { return this.c | this.z << 1 | this.i << 2 | this.d << 3 | 0x30 | this.v << 6 | this.n << 7; }
+  save() { return [this.a, this.x, this.y, this.sp, this.pc, this.c, this.z, this.i, this.d, this.v, this.n]; }
+  load(s) { [this.a, this.x, this.y, this.sp, this.pc, this.c, this.z, this.i, this.d, this.v, this.n] = s; }
   setP(p) { this.c = p & 1; this.z = p >> 1 & 1; this.i = p >> 2 & 1; this.d = p >> 3 & 1; this.v = p >> 6 & 1; this.n = p >> 7 & 1; }
   // run a subroutine until it returns (to the sentinel address $0000), or reaches an address in stop
   call(addr, a = 0, limit = 2e6, stop = null) {
@@ -222,6 +224,16 @@ class SID {
       rc: 0, ec: 0, hold: true, rise: false }));
     this.fc = 0; this.res = 0; this.route = 0; this.mode = 0; this.v3off = 0; this.vol = 0;
     this.lp = 0; this.bp = 0; this.dcx = 0; this.dcy = 0; this.reg = new Uint8Array(32); this.calcFilter();
+  }
+  // the state that the sound depends on, and putting it back. The mute bits and the sample rate stay as they are.
+  save() {
+    return { v: this.v.map(v => ({ ...v })), reg: this.reg.slice(), fc: this.fc, res: this.res, route: this.route, mode: this.mode,
+      v3off: this.v3off, vol: this.vol, lp: this.lp, bp: this.bp, dcx: this.dcx, dcy: this.dcy, frac: this.frac };
+  }
+  load(s) {
+    this.v = s.v.map(v => ({ ...v })); this.reg.set(s.reg);
+    for (const f of ["fc", "res", "route", "mode", "v3off", "vol", "lp", "bp", "dcx", "dcy", "frac"]) this[f] = s[f];
+    this.calcFilter(); // the filter keeps the sample rate of this chip
   }
   setRate(sampleRate) { this.cps = this.clock / (sampleRate * this.os); this.fs = sampleRate * this.os; this.calcFilter(); }
   calcFilter() {
@@ -464,6 +476,15 @@ class Tune {
     while (this.frame < frame) this.step();
     const regs = this.chip.reg.slice(); this.chip.reset();
     for (let r = 0; r < 25; r++) this.chip.write(r, regs[r]);
+  }
+  capture() {
+    return { frame: this.frame, k: this.k, left: this.left || 0, mem: this.mem.slice(), live: this.live.map(l => l && { ...l }),
+      cpu: this.cpu.save(), chip: this.chip.save() };
+  }
+  restore(s) {
+    this.frame = s.frame; if (s.k !== undefined) this.k = s.k;
+    this.mem.set(s.mem); this.live = s.live.map(l => l && { ...l });
+    this.cpu.load(s.cpu); this.chip.load(s.chip); this.left = s.left;
   }
   pattern(ptr) {
     let p = this.patCache.get(ptr);

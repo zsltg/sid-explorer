@@ -66,14 +66,14 @@ class RebuiltPlayer extends Tune {
   installIo() {
     const mem = this.mem, chip = this.chip;
     this.stop = new Uint8Array(65536);
-    let raster = 0, timer = 0;
+    this.raster = 0; this.timer = 0; // counters that the busy-waits move on
     this.flags = [0, 0, 0];
     this.bus.read = a => {
       if ((a & 0xFC00) === 0xD400) return chip.read(a & 0x1F);
       // busy-waits on the raster line or a timer must end: both move on every read
-      if (a === 0xD012) return (raster = (raster + 7) % 312) & 0xFF;
-      if (a === 0xD011) return (mem[a] & 0x7F) | (raster > 255 ? 0x80 : 0);
-      if (a === 0xDC04 || a === 0xDC06 || a === 0xDD04 || a === 0xDD06) return (timer = (timer + 37) & 0xFF);
+      if (a === 0xD012) return (this.raster = (this.raster + 7) % 312) & 0xFF;
+      if (a === 0xD011) return (mem[a] & 0x7F) | (this.raster > 255 ? 0x80 : 0);
+      if (a === 0xDC04 || a === 0xDC06 || a === 0xDD04 || a === 0xDD06) return (this.timer = (this.timer + 37) & 0xFF);
       return mem[a];
     };
     this.bus.write = (a, v) => {
@@ -101,7 +101,7 @@ class RebuiltPlayer extends Tune {
     if (free(1)) m[1] = 0x37;
     if (free(0x314)) { m[0x314] = 0x31; m[0x315] = 0xEA; }
     if (free(0xFFFE)) { m[0xFFFE] = 0x48; m[0xFFFF] = 0xFF; }
-    this.latch = 0;
+    this.latch = 0; this.raster = 0; this.timer = 0;
     this.stop.fill(0);
     this.cpu.call(this.sid.init, song, 2e7);
     if (this.sid.play && !this.sid.rsid) this.playAt = { addr: this.sid.play, irq: false };
@@ -330,6 +330,18 @@ class RebuiltPlayer extends Tune {
         ["Replayed note", `voice ${b.j + 1}, ${nn(b.pitch)} at ${sec(b.start)}`, `its longest note; the bench replays its first ${RB.progSeconds} s of register writes`]] };
   }
   part() { return this.k; }
+  stopAt() { const at = []; for (let a = 0; a < 65536; a++) if (this.stop[a]) at.push(a); return at; } // a few addresses, not the table
+  // what a saved state needs besides the memory, the cpu and the chip: the timer, the call routine and the counters
+  capture() {
+    return { ...super.capture(), rb: { latch: this.latch, nextCycles: this.nextCycles, frameCycles: this.frameCycles, playAt: { ...this.playAt },
+      stop: this.stopAt(), cia: this.cia, vbl: this.vbl, callName: this.callName, flags: this.flags.slice(), raster: this.raster, timer: this.timer } };
+  }
+  restore(s) {
+    super.restore(s);
+    const r = s.rb; Object.assign(this, { latch: r.latch, nextCycles: r.nextCycles, frameCycles: r.frameCycles, playAt: { ...r.playAt },
+      cia: r.cia, vbl: r.vbl, callName: r.callName, raster: r.raster, timer: r.timer });
+    this.stop.fill(0); for (const a of r.stop) this.stop[a] = 1; this.flags = r.flags.slice();
+  }
   seekPart(k, keepChip) {
     const p = this.rip.parts[k];
     this.boot(p.song, keepChip);
