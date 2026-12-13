@@ -342,6 +342,12 @@ class RebuiltPlayer extends Tune {
       cia: r.cia, vbl: r.vbl, callName: r.callName, raster: r.raster, timer: r.timer });
     this.stop.fill(0); for (const a of r.stop) this.stop[a] = 1; this.flags = r.flags.slice();
   }
+  // a rebuilt tune also needs its timer, call routine and counters
+  fits(x, k, frame) {
+    const r = x && x.rb;
+    return super.fits(x, k, frame) && !!r && !!r.playAt && Number.isFinite(r.latch) && r.frameCycles > 0 && Number.isFinite(r.nextCycles) &&
+      Array.isArray(r.stop) && r.stop.every(a => Number.isInteger(a) && a >= 0 && a < 65536) && Array.isArray(r.flags) && r.flags.length === 3;
+  }
   seekPart(k, keepChip) {
     const p = this.rip.parts[k];
     this.boot(p.song, keepChip);
