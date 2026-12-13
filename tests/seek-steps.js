@@ -289,6 +289,15 @@ test("states of an older scan are told from the current one, and states that do 
   assert.equal(empty.states(0).length, 2);
 });
 
+test("whatever shows the states is told when they change", () => {
+  const s = new SavedStates(1, 48000); let told = 0; s.onChange = () => told++;
+  s.begin(0); assert.equal(told, 1);
+  s.append(0, [{ frame: 0, mem: new Uint8Array(65536) }], 5, false); assert.equal(told, 2);
+  s.reach(0, 9); assert.equal(told, 3);
+  s.finish(0); assert.equal(told, 4);
+  s.give(0, [{ frame: 0, mem: new Uint8Array(65536) }]); assert.ok(told >= 5, "a whole part at once");
+});
+
 test("a finished part that is handed over is empty on the sender, and an unfinished one keeps its place", () => {
   const w = new SavedStates(1, 48000); w.begin(0);
   w.add(0, { frame: 0, mem: new Uint8Array(65536) }); w.reach(0, 30);

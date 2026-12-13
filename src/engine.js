@@ -487,6 +487,7 @@ class SavedStates {
   constructor(parts, rate) { this.rate = rate; this.lists = Array.from({ length: parts }, () => this.empty()); }
   // upTo: how far along the part the scan is, in calls. A jump can use the states up to there, or any in a finished part.
   // gen: which scan of the part the states are from. Each begin() makes a new one (see isCurrent).
+  // onChange: called when the states change, so that whatever shows them stays right.
   empty(gen = 0) { return { states: [], done: false, upTo: -Infinity, prev: null, count: 0, gen, fresh: false }; }
   get count() { return this.lists.length; }
   has(k) { return Number.isInteger(k) && k >= 0 && k < this.lists.length; }
@@ -494,9 +495,10 @@ class SavedStates {
   states(k) { return this.lists[k].states; }
   upTo(k) { return this.lists[k].upTo; }
   gen(k) { return this.lists[k].gen; }
-  begin(k) { this.lists[k] = this.empty(this.lists[k].gen + 1); }
+  begin(k) { this.lists[k] = this.empty(this.lists[k].gen + 1); this.changed(); }
   // A new scan of the part starts: what is there stays good for a jump until the first piece of the new scan comes and takes its place.
   restart(k) { this.lists[k].gen++; this.lists[k].fresh = true; }
+  changed() { if (this.onChange) this.onChange(); }
   // whether states that come with this scan number are from the scan that the part is on now, and not an older one
   isCurrent(k, gen) { return this.has(k) && Number.isInteger(gen) && gen === this.lists[k].gen; }
   add(k, state) { // a capture of the player
@@ -508,8 +510,8 @@ class SavedStates {
     } else list.prev = full.slice(); // the state itself may go to another thread, and the next changes are against this memory
     list.states.push(state);
   }
-  reach(k, frame) { this.lists[k].upTo = frame; }
-  finish(k) { this.lists[k].done = true; this.lists[k].prev = null; }
+  reach(k, frame) { this.lists[k].upTo = frame; this.changed(); }
+  finish(k) { this.lists[k].done = true; this.lists[k].prev = null; this.changed(); }
   // What a scan has made since the last time, to go to another thread (the buffers move with it), and the other side taking it in.
   takeNew(k) {
     const list = this.lists[k], states = list.states, buffers = [];
@@ -530,6 +532,7 @@ class SavedStates {
     if (all.some((x, i) => i && x.frame <= all[i - 1].frame)) throw new Error("saved states that are out of order");
     if (list.fresh) list = this.lists[k] = this.empty(list.gen);
     list.states = all; list.upTo = Math.max(list.upTo, upTo); if (done) list.done = true;
+    this.changed();
   }
   // a whole part at once
   give(k, states) { this.begin(k); this.append(k, states, Infinity, true); }

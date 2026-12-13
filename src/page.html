@@ -78,7 +78,8 @@ button:focus-visible{outline:2px solid #fff;outline-offset:2px}
 .seg{position:relative;height:30px;border:0;padding:0;background:var(--edge);border-radius:3px;overflow:hidden;cursor:pointer;color:var(--ink);font:600 13px "IBM Plex Mono",monospace;min-width:5px;--p:0%}
 .seg span{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none}
 .seg:hover{background:#383838}
-.seg.cur{background:linear-gradient(90deg,var(--play) var(--p),var(--panel) var(--p))}
+/* the playing part: played, then where a jump starts from a saved state at once (the playhead's orange, faint: a hue the idle parts do not have), then the rest */
+.seg.cur{--have:color-mix(in srgb,var(--play) 14%,var(--panel));background:linear-gradient(90deg,var(--play) var(--p),var(--have) var(--p) var(--ready,0%),var(--panel) var(--ready,0%))}
 .seg.cur span{color:transparent;background:linear-gradient(90deg,var(--playink) var(--p),#fff var(--p));-webkit-background-clip:text;background-clip:text}
 .grid-tools{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding-bottom:10px}
 .grid-tools button{min-height:32px}
@@ -109,7 +110,7 @@ body.seeking,body.seeking *{cursor:progress}
 .seg.seeking span{z-index:1}
 #segtip{position:fixed;z-index:15;transform:translate(-50%,-50%);padding:3px 7px;border-radius:4px;background:var(--panel);color:var(--play);font:600 12px "IBM Plex Mono",monospace;letter-spacing:.08em;pointer-events:none;white-space:nowrap;box-shadow:0 -8px 24px rgba(0,0,0,.6)}
 .seg.cur:hover::before{content:"";position:absolute;top:0;bottom:0;left:var(--h,-1px);width:1px;background:var(--hc,var(--play));pointer-events:none;z-index:2}
-.seg.cur.seeking{background:linear-gradient(90deg,var(--play) var(--from),var(--panel) var(--from))}
+.seg.cur.seeking{background:linear-gradient(90deg,var(--play) var(--from),var(--have) var(--from) var(--ready,0%),var(--panel) var(--ready,0%))}
 .seg.cur.seeking span{background:linear-gradient(90deg,var(--playink) var(--from),#fff var(--from));-webkit-background-clip:text;background-clip:text}
 @keyframes seekpulse{from{opacity:.15}to{opacity:1}}
 .busy{position:fixed;inset:0;z-index:20;display:grid;place-items:center;background:rgba(0,0,0,.86);opacity:0;transition:opacity .18s ease-out}
@@ -439,10 +440,10 @@ function preload(i) {
   stopPreload();
   if (i !== ti || typeof Worker === "undefined") return;
   const owner = players[i], t = TUNES[i], sr = rateNow();
-  if (!owner.saved || owner.saved.rate !== sr) owner.saved = new SavedStates(owner.rip.parts.length, sr);
+  if (!owner.saved || owner.saved.rate !== sr) { owner.saved = new SavedStates(owner.rip.parts.length, sr); owner.saved.onChange = showReady; showReady(); }
   owner.savedUsed = Date.now(); trimSaved(players, owner, SAVED_LIMIT);
   const job = preloading = { pool: null, url: null, rip: undefined };
-  const fail = why => { if (preloading === job) { console.warn("No saved states for jumps:", why); owner.saved = null; stopPreload(); } }; // jumps keep the lead-in
+  const fail = why => { if (preloading === job) { console.warn("No saved states for jumps:", why); owner.saved = null; stopPreload(); showReady(); } }; // jumps keep the lead-in
   const spawn = () => { // a worker for the pool, or null
     let worker;
     try {
@@ -506,6 +507,15 @@ async function clickPart(el, ev) {
   const x = ev.clientX - r.left;
   await jump.run(el, parts[k].start + frameAt(parts[k], x, r.width), Math.min(100, Math.max(0, 100 * x / r.width)));
 }
+// How far the saved states of each part go, as a share of the part. The playing part shows it, as the part of its bar
+// where a jump starts from a saved state at once.
+function showReady() {
+  if (!segs) return;
+  segs.forEach((el, k) => {
+    const share = player.saved && parts[k] ? player.saved.progress(k, parts[k].start, parts[k].frames) : 0;
+    el.style.setProperty("--ready", (100 * share).toFixed(1) + "%");
+  });
+}
 function wireTuneBar() {
   for (const el of segs) {
     el.addEventListener("pointermove", ev => showTime(el, ev));
@@ -527,7 +537,7 @@ function loadTune(i) {
   $("timeline").innerHTML = parts.map((p, k) =>
     `<button class="seg" style="flex:${p.frames} 1 0" data-k="${k}" title="${trackTitle(k) || player.partName + " " + (k + 1)}${where(p)} · ${mmss(p.frames)}"><span>${k + 1}</span></button>`).join("");
   segs = [...document.querySelectorAll(".seg")];
-  wireTuneBar();
+  wireTuneBar(); showReady();
   lastPart = -1; drawn = []; drawnTimeRow = null; hist = []; songFrame = 0;
   applySolo();
 }
@@ -1297,7 +1307,7 @@ function ensureAudio() {
   if (ctx) return;
   const AC = window.AudioContext || window.webkitAudioContext;
   ctx = new AC(); player.chip.setRate(ctx.sampleRate); makeNode();
-  if (player.saved && player.saved.rate !== ctx.sampleRate) { player.saved = null; preload(ti); } // saved states are for one sample rate
+  if (player.saved && player.saved.rate !== ctx.sampleRate) { player.saved = null; showReady(); preload(ti); } // saved states are for one sample rate
 }
 // where a song's music starts: the first call whose row on screen holds a note (Synth Sample's songs open with
 // a second of setup); a part with no patterns starts at its start. Found once per part.
@@ -1329,7 +1339,7 @@ const jump = {
     this.cancel();
     const from = el.classList.contains("cur") ? parseFloat(el.style.getPropertyValue("--p")) || 0 : 0;
     el.style.setProperty("--from", Math.min(from, to).toFixed(2) + "%"); el.style.setProperty("--span", Math.abs(to - from).toFixed(2) + "%");
-    const job = this.current = { cancelled: false, before: player.capture(), el };
+    const tune = ti, job = this.current = { cancelled: false, before: player.capture(), el };
     queue = []; toNext = 0; // the screen does not follow the audio that was made before the click
     el.classList.add("seeking"); document.body.classList.add("seeking");
     try {
@@ -1340,7 +1350,10 @@ const jump = {
     } catch (e) {
       this.cancel(job);
       $("err").textContent = "The jump failed: " + e.message;
-    } finally { this.end(job); }
+    } finally { // a jump can let go of a damaged part: the song that plays is scanned again (not for another tune)
+      this.end(job);
+      if (ti === tune && cur && preloading?.want) preloading.want(cur.part);
+    }
   },
   cancel(job = this.current) { // it returns whether there was a jump to cancel
     if (!job || job !== this.current) return false;
