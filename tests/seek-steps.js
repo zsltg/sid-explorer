@@ -2,7 +2,7 @@ const path = require("path"), here = f => path.join(__dirname, "..", f);
 // The parts of a jump that tests/seek-warm.js does not reach: the steps and a stop halfway, the ends of a part, the
 // saved states as changes, the light run, and the edges of sameChip.
 const { test } = require("node:test"), assert = require("node:assert"), fs = require("fs");
-const { openTune, chipTrace, sameChip, SavedStates, trimSaved } = require(here("src/engine.js"));
+const { openTune, chipTrace, sameChip, SavedStates, scanNeeded, startScan, planWorker, ScanPool, trimSaved } = require(here("src/engine.js"));
 const { RebuiltPlayer } = require(here("src/rebuild.js"));
 const hash = x => require("crypto").createHash("md5").update(x).digest("hex");
 const open = name => openTune(fs.readFileSync(here("tunes/" + name)), 48000);
@@ -109,29 +109,44 @@ test("a scan keeps no state after the last one, and does not run on to the end o
   assert.equal(t.frame, p.start);
 });
 
-test("saved states: full and changed ones, their size, and giving a part to another thread", () => {
+test("saved states: full and changed ones, their size, and a part going to another thread as it is scanned", () => {
   const full = () => ({ frame: 0, mem: new Uint8Array(65536) });
-  const saved = new SavedStates(2);
+  const saved = new SavedStates(2, 48000);
   assert.equal(saved.bytes(), 0);
   saved.begin(0);
-  for (let i = 0; i < 5; i++) { const x = full(); x.frame = i * 10; x.mem[7] = i; saved.add(0, x); }
-  const states = saved.states(0);
-  assert.deepEqual(states.map(x => !!x.mem), [true, false, false, false, true], "every fourth is full");
-  assert.equal(saved.nearest(0, 100), -1, "a part that is not finished is not used");
-  saved.finish(0);
-  assert.equal(saved.nearest(0, 25), 2, "the closest state at or before the frame");
-  assert.equal(saved.nearest(0, 0), 0);
-  assert.equal(saved.state(0, 3).mem[7], 3, "the memory put back together from the changes");
-  assert.equal(saved.state(0, 4).mem[7], 4);
-  assert.equal(saved.bytes(), 2 * (65536 + 2000) + 3 * (1 * 3 + 2000), "two full states, and three that changed one byte");
-  const { states: out, buffers } = saved.take(0);
-  assert.equal(out.length, 5); assert.equal(buffers.length, 2 + 3 * 2);
-  assert.equal(saved.states(0).length, 0, "the part is let go");
-  assert.equal(saved.isDone(0), false, "and it is no longer there to use");
-  const other = new SavedStates(2); other.give(1, out);
-  assert.ok(other.isDone(1)); assert.equal(other.nearest(1, 25), 2);
+  const mk = i => { const x = full(); x.frame = i * 10; x.mem[7] = i; return x; };
+  for (let i = 0; i < 3; i++) saved.add(0, mk(i));
+  saved.reach(0, 25);
+  // what is new goes to the other thread; the scan goes on from there (the next changes are against the memory of the state before)
+  const first = saved.takeNew(0);
+  assert.deepEqual(first.states.map(x => !!x.mem), [true, false, false], "every fourth is full");
+  assert.equal(first.upTo, 25); assert.equal(first.done, false);
+  assert.equal(first.buffers.length, 1 + 2 * 2, "one full memory, two sets of changes");
+  assert.equal(saved.states(0).length, 0, "the states are let go");
+  for (let i = 3; i < 6; i++) saved.add(0, mk(i));
+  saved.reach(0, 55); saved.finish(0);
+  const second = saved.takeNew(0);
+  assert.deepEqual(second.states.map(x => !!x.mem), [false, true, false], "and the cadence goes on across the two sets");
+  assert.equal(second.done, true);
+  const other = new SavedStates(2, 48000);
+  other.append(1, first.states, first.upTo, first.done);
+  assert.equal(other.nearest(1, 15), 1, "a state that has come can be used for a frame up to how far the scan is");
+  assert.equal(other.nearest(1, 25), 2);
+  assert.equal(other.nearest(1, 26), -1, "and not beyond");
+  assert.equal(other.isDone(1), false);
+  other.append(1, second.states, second.upTo, second.done);
+  assert.ok(other.isDone(1));
+  assert.equal(other.nearest(1, 5000), 5, "a finished part is used for any frame");
+  assert.equal(other.state(1, 4).mem[7], 4, "the memory put back together from the changes, across the two sets");
+  assert.equal(other.state(1, 3).mem[7], 3);
+  assert.equal(other.progress(1, 0, 100), 1);
+  const part = new SavedStates(1, 48000); part.begin(0); part.reach(0, 40);
+  assert.equal(part.progress(0, 0, 100), 0.4); assert.equal(part.progress(0, 50, 100), 0, "nothing before the start");
+  assert.equal(other.bytes(), 2 * (65536 + 2000) + 4 * (1 * 3 + 2000), "two full states, and four that changed one byte (or none)");
   assert.ok(other.has(1) && !other.has(2) && !other.has(-1));
   for (const k of [null, "", false, 0.5, undefined, NaN, "1"]) assert.equal(other.has(k), false, `has(${String(k)})`);
+  assert.throws(() => other.append(0, [null], 1, false), /not states/);
+  assert.throws(() => other.append(0, [], NaN, false), /not states/);
 });
 
 // a jump with a damaged saved state: the state is not used, the part is let go, and a lead-in does the jump
@@ -209,6 +224,239 @@ test("saved states of another sample rate or another tune are not used, and are 
   t.saved = new SavedStates(t.rip.parts.length + 1, mine.rate); t.saved.give(k, mine.states(k)); // from a tune with more parts
   assert.equal(t.savedState(k, target), null, "another tune");
   t.saved = null; assert.equal(t.savedState(k, target), null, "no states at all");
+});
+
+// the page's side of a scan: what a worker has made since the last time goes into a SavedStates, as the page does with a message
+function pageTakes(worker, page, k, gen) {
+  const m = worker.saved.takeNew(k), taken = page.isCurrent(k, gen);
+  if (taken) page.append(k, m.states, m.upTo, m.done);
+  return { m, taken };
+}
+
+test("a scan stopped halfway: the part is usable up to where the scan has got, and not beyond", () => {
+  const t = open("Commando.sid"), k = 0, p = t.rip.parts[k], page = new SavedStates(t.rip.parts.length, 48000);
+  t.sliceMs = 0;
+  const it = t.scanPart(k, 2); // a state every 2 s (a step is one call of the player: 20 ms)
+  const reached = [];
+  let chunks = 0, gotStates = 0;
+  for (let n = 0; n < 3000 && gotStates < 4; n++) {
+    it.next(); reached.push(t.saved.upTo(k));
+    if (n % 50 === 49) { const { m, taken } = pageTakes(t, page, k, 0); chunks++; gotStates += m.states.length; assert.ok(taken); }
+  }
+  assert.ok(chunks >= 2 && gotStates >= 4, "several pieces, with states in them");
+  assert.ok(reached.every((f, i) => i === 0 || f >= reached[i - 1]), "the scan only goes forward");
+  assert.ok(!page.isDone(k));
+  const upTo = page.upTo(k), states = page.states(k);
+  assert.ok(upTo > states[states.length - 1].frame && upTo < p.start + p.frames, "the scan is past its last state and not done");
+  assert.ok(page.progress(k, p.start, p.frames) > 0 && page.progress(k, p.start, p.frames) < 1);
+  assert.equal(page.nearest(k, upTo), states.length - 1, "a frame the scan has passed: the last state");
+  assert.equal(page.nearest(k, upTo + 1), -1, "a frame it has not: none");
+  // a jump on the part that is partly there starts from a state, and matches a full run
+  const target = upTo - 3, exact = (() => { t.saved = null; t.seek(p.start); t.runSilent(target); return JSON.stringify({ ...t.capture(), mem: 0, chip: null }); })();
+  t.saved = page;
+  const lead = t.seekWarm(target);
+  assert.ok(lead <= 2 * 50 + 50, "it ran from a state (at most 2 s of calls and a little), not from the start");
+  assert.equal(JSON.stringify({ ...t.capture(), mem: 0, chip: null }), exact, "and ended where a full run does");
+});
+
+test("a message with no states in it, only how far the scan has got, moves the frontier", () => {
+  const page = new SavedStates(1, 48000), x = { frame: 0, mem: new Uint8Array(65536) };
+  page.append(0, [x], 100, false);
+  assert.equal(page.upTo(0), 100);
+  page.append(0, [], 350, false); // nothing new but the frontier
+  assert.equal(page.upTo(0), 350); assert.equal(page.states(0).length, 1);
+  assert.equal(page.nearest(0, 300), 0); assert.equal(page.nearest(0, 351), -1);
+  page.append(0, [], 200, false); assert.equal(page.upTo(0), 350, "the frontier does not go back");
+});
+
+test("states of an older scan are told from the current one, and states that do not follow on are refused", () => {
+  const page = new SavedStates(1, 48000), full = f => ({ frame: f, mem: new Uint8Array(65536) }), change = f => ({ frame: f, mem: null, delta: { at: new Uint16Array(0), to: new Uint8Array(0) } });
+  const g0 = page.gen(0);
+  assert.ok(page.isCurrent(0, g0));
+  page.begin(0);
+  assert.equal(page.gen(0), g0 + 1, "each begin is a new scan");
+  assert.equal(page.isCurrent(0, g0), false, "the old scan is not the current one");
+  assert.ok(page.isCurrent(0, page.gen(0)));
+  for (const bad of [undefined, null, "1", 1.5, NaN]) assert.equal(page.isCurrent(0, bad), false, `a scan number of ${String(bad)}`);
+  assert.equal(page.isCurrent(3, 0), false, "no such part");
+  page.append(0, [full(0)], 10, false);
+  assert.throws(() => page.append(0, [full(0)], 20, false), /out of order/, "the same frame again");
+  assert.throws(() => page.append(0, [change(5), full(3)], 20, false), /out of order/);
+  const empty = new SavedStates(1, 48000);
+  assert.throws(() => empty.append(0, [change(5)], 20, false), /start with a change/, "a change with no memory before it");
+  assert.equal(empty.states(0).length, 0, "and nothing was taken in");
+  empty.append(0, [full(0), change(10)], 20, false); // a full state first, then changes
+  assert.equal(empty.states(0).length, 2);
+});
+
+test("a finished part that is handed over is empty on the sender, and an unfinished one keeps its place", () => {
+  const w = new SavedStates(1, 48000); w.begin(0);
+  w.add(0, { frame: 0, mem: new Uint8Array(65536) }); w.reach(0, 30);
+  const first = w.takeNew(0);
+  assert.equal(first.done, false); assert.equal(w.upTo(0), 30, "it is on its way: the frontier stays");
+  w.add(0, { frame: 10, mem: new Uint8Array(65536) }); w.reach(0, 60); w.finish(0);
+  const last = w.takeNew(0);
+  assert.equal(last.done, true);
+  assert.equal(w.isDone(0), false, "a part with the other side is not done here: nothing is left to use");
+  assert.equal(w.states(0).length, 0); assert.equal(w.upTo(0), -Infinity); assert.equal(w.nearest(0, 5), -1);
+});
+
+test("a part that was half there, in a tune you left and came back to, is scanned again from the start", () => {
+  const t = open("Commando.sid"), k = 2, p = t.rip.parts[k], page = new SavedStates(t.rip.parts.length, 48000); // the short part, 10 s
+  t.sliceMs = 0;
+  const asked1 = new Map();
+  assert.ok(scanNeeded(page, k, asked1), "not asked yet");
+  const gen1 = startScan(page, k, asked1);
+  assert.equal(gen1, page.gen(k)); assert.equal(scanNeeded(page, k, asked1), false, "asked once");
+  const it = t.scanPart(k, 1); for (let n = 0; n < 150; n++) it.next(); // the first worker gets part of the way (3 s)
+  assert.ok(pageTakes(t, page, k, gen1).taken);
+  const before = page.states(k).length;
+  assert.ok(before >= 2 && !page.isDone(k));
+  // you leave: that worker stops. You come back: a new worker, and nothing asked yet
+  const asked2 = new Map();
+  assert.ok(scanNeeded(page, k, asked2), "the new worker has not been asked, and the part is not done");
+  const gen2 = startScan(page, k, asked2);
+  assert.ok(gen2 > gen1, "a new scan");
+  assert.equal(page.states(k).length, before, "what the first worker made stays good for a jump until the new scan sends its first piece");
+  assert.ok(page.nearest(k, page.upTo(k)) >= 0);
+  const t2 = open("Commando.sid"); t2.sliceMs = 0;
+  const it2 = t2.scanPart(k, 1); let doneAt = -1;
+  for (let n = 0; n < 5000 && doneAt < 0; n++) { if (it2.next().done) doneAt = n; if (n % 40 === 0 || doneAt >= 0) assert.ok(pageTakes(t2, page, k, gen2).taken); }
+  assert.ok(page.isDone(k));
+  const frames = page.states(k).map(x => x.frame);
+  assert.ok(frames.every((f, i) => i === 0 || f > frames[i - 1]), "in order, with nothing from the first scan twice");
+  assert.equal(frames[0], p.start);
+  // a message from the first worker, late, is not from the current scan
+  assert.equal(page.isCurrent(k, gen1), false, "the first worker's pieces are refused");
+  assert.equal(page.isCurrent(k, gen2), true);
+});
+
+test("scanNeeded and startScan: ask once, ask again after the states were let go, and never for a part that is done or not there", () => {
+  const saved = new SavedStates(2, 48000), asked = new Map();
+  assert.equal(scanNeeded(null, 0, asked), false, "no states at all");
+  assert.equal(scanNeeded(saved, 5, asked), false, "no such part");
+  assert.equal(scanNeeded(saved, -1, asked), false);
+  assert.equal(scanNeeded(saved, 0, asked), true);
+  assert.equal(scanNeeded(saved, 0, asked), true, "asking is a command: scanNeeded only looks, it does not change what is asked");
+  assert.equal(asked.size, 0);
+  const g = startScan(saved, 0, asked);
+  assert.ok(Number.isInteger(g)); assert.equal(asked.get(0), g);
+  assert.equal(scanNeeded(saved, 0, asked), false, "asked");
+  saved.begin(0); // a jump found a damaged state and let the part go
+  assert.equal(scanNeeded(saved, 0, asked), true, "its scan number changed: ask again");
+  const g2 = startScan(saved, 0, asked);
+  assert.equal(g2, g + 1, "for the new scan, with no second begin");
+  assert.equal(scanNeeded(saved, 0, asked), false);
+  saved.append(0, [{ frame: 0, mem: new Uint8Array(65536) }], 1, true);
+  assert.equal(scanNeeded(saved, 0, asked), false, "a part that is done");
+  assert.equal(scanNeeded(saved, 0, new Map()), false, "a part that is done, asked or not");
+  assert.equal(saved.states(0).length, 1, "and its states are not let go");
+  // a part with states from an earlier worker: the new worker has not been asked, so the states are replaced by its first piece
+  const old = new SavedStates(1, 48000); old.begin(0); old.append(0, [{ frame: 0, mem: new Uint8Array(65536) }], 50, false);
+  assert.equal(scanNeeded(old, 0, new Map()), true);
+  assert.equal(old.states(0).length, 1, "looking does not let go of anything");
+  startScan(old, 0, new Map());
+  assert.equal(old.states(0).length, 1, "starting keeps them: they are good for a jump until the new scan sends its first piece");
+  assert.ok(old.nearest(0, 40) >= 0);
+  old.append(0, [{ frame: 0, mem: new Uint8Array(65536) }, { frame: 10, mem: new Uint8Array(65536) }], 15, false);
+  assert.equal(old.states(0).length, 2, "and the first piece takes their place (the same frame again is not out of order)");
+  assert.equal(old.upTo(0), 15, "with the frontier of the new scan, not the old one");
+});
+
+test("planWorker: a part that a worker has is asked of that worker, then an idle one, then a new one, and at the limit the one played longest ago is replaced", () => {
+  const w = (pending, lastPlayed) => ({ pending: new Set(pending), lastPlayed });
+  assert.deepEqual(planWorker([], 3), { action: "spawn" }, "no worker yet");
+  assert.deepEqual(planWorker([w([1], 1)], 3), { action: "spawn" }, "one is busy, and the limit is two");
+  assert.deepEqual(planWorker([w([1, 3], 2), w([2], 1)], 3), { action: "use", index: 0 }, "the worker that has the part (its new scan takes the place of the old one)");
+  assert.deepEqual(planWorker([w([1], 1), w([], 2)], 3), { action: "use", index: 1 }, "a worker with nothing left");
+  assert.deepEqual(planWorker([w([1], 5), w([2], 3)], 4), { action: "replace", index: 1 }, "at the limit the worker that was played longest ago");
+  assert.deepEqual(planWorker([w([2], 3), w([1], 5)], 4), { action: "replace", index: 0 });
+  assert.deepEqual(planWorker([w([1], 1), w([2], 2), w([3], 3)], 9, 3), { action: "replace", index: 0 }, "a limit of three");
+  assert.deepEqual(planWorker([w([1], 1)], 9, 3), { action: "spawn" }, "below a limit of three");
+});
+
+// a pool with fake workers, to see what it asks of them
+function fakePool(parts = 8) {
+  const saved = new SavedStates(parts, 48000), log = { made: [], stopped: [] };
+  const spawn = () => {
+    const rec = { id: log.made.length, sent: [], send(m) { this.sent.push(m); }, stop() { log.stopped.push(this.id); } };
+    log.made.push(rec); return rec;
+  };
+  return { saved, log, pool: new ScanPool(saved, spawn, 2) };
+}
+
+test("the worker of the song played last and the one before it keep loading: A, B, A, C drops B", () => {
+  const { pool, log } = fakePool(), A = 0, B = 1, C = 2;
+  assert.equal(pool.want(A), true); assert.equal(pool.want(B), true); // the previous song is A: it keeps loading
+  assert.equal(pool.workers.length, 2); assert.deepEqual(log.stopped, []);
+  assert.equal(pool.want(A), false, "A is played again: nothing new to ask"); // the previous song is B: it keeps loading
+  assert.equal(pool.workers.length, 2); assert.deepEqual(log.stopped, []);
+  assert.equal(log.made[0].sent.filter(m => m.scan === A).length, 1, "A was asked once");
+  pool.want(C); // the previous song is A: B is neither this nor the one before, so its work is dropped
+  assert.deepEqual(log.stopped, [1], "the worker of B is stopped");
+  assert.deepEqual(pool.workers.map(w => [...w.pending.keys()]).sort(), [[A], [C]]);
+  assert.equal(pool.asked.has(B), false, "B is asked for again when it plays");
+  pool.want(B); // B plays again, after C: the older of the other two, A, is dropped
+  assert.deepEqual(log.stopped, [1, 0]);
+  assert.deepEqual(pool.workers.map(w => [...w.pending.keys()]).sort(), [[B], [C]]);
+});
+
+test("a worker that has finished its song stops, so a third song does not have to drop one", () => {
+  const { pool, log } = fakePool();
+  pool.want(0); pool.want(1);
+  const [w0, w1] = pool.workers;
+  pool.finished(w0, 0, w0.pending.get(0));
+  assert.deepEqual(log.stopped, [0], "no song left: it stops");
+  assert.equal(pool.workers.length, 1);
+  pool.want(2);
+  assert.deepEqual(log.stopped, [0], "room for a new worker: the worker of song 1 keeps going");
+  assert.deepEqual(pool.workers.map(w => [...w.pending.keys()]).sort(), [[1], [2]]);
+  assert.ok(w1.pending.has(1));
+});
+
+test("a scan that was let go still lets its worker stop, and the song is asked for again", () => {
+  const { pool, saved, log } = fakePool();
+  pool.want(0);
+  const rec = pool.workers[0], gen = rec.pending.get(0);
+  saved.begin(0); // a jump found a damaged state and let the part go: the scan of the worker is not the current one
+  assert.equal(saved.isCurrent(0, gen), false);
+  pool.finished(rec, 0, gen); // the worker sends the end of the scan it was asked for, and the page does not take the states
+  assert.deepEqual(log.stopped, [0], "it has no song left: it stops, and does not hold one of the two places");
+  assert.equal(pool.workers.length, 0);
+  assert.equal(pool.want(0), true, "asked again, for the new scan");
+  assert.deepEqual(log.made[1].sent, [{ scan: 0, gen: saved.gen(0) }]);
+});
+
+test("the end of an older scan of a song that was asked for again does not stop the worker", () => {
+  const { pool, saved, log } = fakePool();
+  pool.want(0);
+  const rec = pool.workers[0], gen1 = rec.pending.get(0);
+  saved.begin(0);
+  pool.want(0); // asked again: the same worker takes it, and its new scan takes the place of the old one
+  assert.equal(pool.workers.length, 1); assert.equal(rec.pending.get(0), saved.gen(0));
+  pool.finished(rec, 0, gen1); // the end of the old scan comes late
+  assert.deepEqual(log.stopped, [], "the worker is still on the new scan");
+  assert.equal(pool.workers.length, 1); assert.ok(rec.pending.has(0));
+});
+
+test("a worker that cannot start is not asked, and nothing is begun", () => {
+  const saved = new SavedStates(2, 48000), pool = new ScanPool(saved, () => null, 2), gen = saved.gen(0);
+  assert.equal(pool.want(0), false);
+  assert.equal(pool.asked.size, 0); assert.equal(saved.gen(0), gen, "the part is not on a new scan");
+});
+
+test("stopAll stops every worker", () => {
+  const { pool, log } = fakePool(); pool.want(0); pool.want(1);
+  pool.stopAll();
+  assert.deepEqual(log.stopped.sort(), [0, 1]); assert.equal(pool.workers.length, 0);
+});
+
+test("progress of a part's saved states: nothing yet, beyond the end, and from a part that does not start at 0", () => {
+  const s = new SavedStates(1, 48000);
+  assert.equal(s.progress(0, 0, 100), 0, "nothing yet (the frontier is -Infinity)");
+  s.reach(0, 150); assert.equal(s.progress(0, 0, 100), 1, "past the end: all of it");
+  s.reach(0, 1050); assert.equal(s.progress(0, 1000, 200), 0.25, "a part that starts at 1000");
+  s.reach(0, 900); assert.equal(s.progress(0, 1000, 200), 0, "before its start");
 });
 
 test("the tunes seen longest ago go first when too much is kept", () => {

@@ -484,38 +484,63 @@ function sameChip(a, b) {
 // other three only the bytes that changed since the state before. A part is used once its scan is done.
 class SavedStates {
   // parts: how many parts the tune has. rate: the sample rate of the chip that made the states (a state is only good for that rate)
-  constructor(parts, rate) { this.rate = rate; this.lists = Array.from({ length: parts }, () => ({ states: [], done: false, prev: null })); }
+  constructor(parts, rate) { this.rate = rate; this.lists = Array.from({ length: parts }, () => this.empty()); }
+  // upTo: how far along the part the scan is, in calls. A jump can use the states up to there, or any in a finished part.
+  // gen: which scan of the part the states are from. Each begin() makes a new one (see isCurrent).
+  empty(gen = 0) { return { states: [], done: false, upTo: -Infinity, prev: null, count: 0, gen, fresh: false }; }
   get count() { return this.lists.length; }
   has(k) { return Number.isInteger(k) && k >= 0 && k < this.lists.length; }
   isDone(k) { return this.lists[k].done; }
   states(k) { return this.lists[k].states; }
-  begin(k) { Object.assign(this.lists[k], { states: [], done: false, prev: null }); }
+  upTo(k) { return this.lists[k].upTo; }
+  gen(k) { return this.lists[k].gen; }
+  begin(k) { this.lists[k] = this.empty(this.lists[k].gen + 1); }
+  // A new scan of the part starts: what is there stays good for a jump until the first piece of the new scan comes and takes its place.
+  restart(k) { this.lists[k].gen++; this.lists[k].fresh = true; }
+  // whether states that come with this scan number are from the scan that the part is on now, and not an older one
+  isCurrent(k, gen) { return this.has(k) && Number.isInteger(gen) && gen === this.lists[k].gen; }
   add(k, state) { // a capture of the player
     const list = this.lists[k], full = state.mem;
-    if (list.states.length % 4) {
+    if (list.count++ % 4) {
       const at = []; for (let a = 0; a < 65536; a++) if (full[a] !== list.prev[a]) at.push(a);
       state.delta = { at: Uint16Array.from(at), to: Uint8Array.from(at, a => full[a]) }; state.mem = null;
-    }
-    list.states.push(state); list.prev = full;
+      list.prev = full;
+    } else list.prev = full.slice(); // the state itself may go to another thread, and the next changes are against this memory
+    list.states.push(state);
   }
+  reach(k, frame) { this.lists[k].upTo = frame; }
   finish(k) { this.lists[k].done = true; this.lists[k].prev = null; }
-  // A finished part, to go to another thread (the buffers move with it), and the other side taking it in.
-  take(k) {
-    const states = this.lists[k].states, buffers = [];
+  // What a scan has made since the last time, to go to another thread (the buffers move with it), and the other side taking it in.
+  takeNew(k) {
+    const list = this.lists[k], states = list.states, buffers = [];
     for (const x of states) { if (x.mem) buffers.push(x.mem.buffer); if (x.delta) buffers.push(x.delta.at.buffer, x.delta.to.buffer); }
-    this.lists[k].states = []; this.lists[k].done = false; // the part is with the other side now
-    return { states, buffers };
+    const m = { states, upTo: list.upTo, done: list.done, buffers };
+    if (list.done) this.lists[k] = this.empty(list.gen); // a finished part is with the other side now
+    else list.states = [];
+    return m;
   }
-  give(k, states) {
-    if (!Array.isArray(states) || !states.every(x => x && typeof x === "object" && Number.isFinite(x.frame) && (x.mem || x.delta))) throw new Error("saved states that are not states");
-    this.lists[k] = { states, done: true, prev: null };
+  // Take in what a scan has sent (check isCurrent first). The states must follow on: the list starts with a full state
+  // (a change needs the memory before it), and the frames go up. It throws when they do not.
+  append(k, states, upTo, done) {
+    if (!Array.isArray(states) || !states.every(x => x && typeof x === "object" && Number.isFinite(x.frame) && (x.mem || x.delta)) || typeof upTo !== "number" || upTo !== upTo)
+      throw new Error("saved states that are not states");
+    let list = this.lists[k];
+    const all = (list.fresh ? [] : list.states).concat(states); // the first piece of a new scan takes the place of what is there
+    if (all.length && !all[0].mem) throw new Error("saved states that start with a change");
+    if (all.some((x, i) => i && x.frame <= all[i - 1].frame)) throw new Error("saved states that are out of order");
+    if (list.fresh) list = this.lists[k] = this.empty(list.gen);
+    list.states = all; list.upTo = Math.max(list.upTo, upTo); if (done) list.done = true;
   }
-  // the closest state of a finished part at or before the frame: its index, or -1
+  // a whole part at once
+  give(k, states) { this.begin(k); this.append(k, states, Infinity, true); }
+  // the closest state at or before the frame that a jump can start from: its index, or -1
   nearest(k, frame) {
     const list = this.lists[k]; let at = -1;
-    if (list.done) for (let i = 0; i < list.states.length && list.states[i].frame <= frame; i++) at = i;
+    if (list.done || frame <= list.upTo) for (let i = 0; i < list.states.length && list.states[i].frame <= frame; i++) at = i;
     return at;
   }
+  // how much of a part is there, from 0 to 1
+  progress(k, start, frames) { const l = this.lists[k]; return l.done ? 1 : Math.max(0, Math.min(1, (l.upTo - start) / frames)); }
   // state i of a part, with all of its memory: the last full state before it, and the changes after that
   state(k, i) {
     const states = this.lists[k].states, x = states[i];
@@ -530,6 +555,76 @@ class SavedStates {
     return { ...x, mem };
   }
   bytes() { return this.lists.reduce((n, l) => n + l.states.reduce((m, x) => m + (x.mem ? x.mem.length : x.delta ? x.delta.at.length * 3 : 0) + 2000, 0), 0); }
+}
+// Whether a worker has to be asked for a scan of part k. asked (a Map) is what it has been asked for: the scan number of each part.
+// A part is asked for once, and again when its states were let go since (it is on a new scan number).
+function scanNeeded(saved, k, asked) {
+  if (!saved || !saved.has(k) || saved.isDone(k)) return false;
+  return !asked.has(k) || asked.get(k) !== saved.gen(k);
+}
+// Start a scan of part k for the worker: what is there of the part that this worker has not been asked for is from an earlier
+// worker (you went to another tune and came back). It stays good for a jump until the new scan sends its first piece, and that
+// piece takes its place, so that the new scan starts clean. It returns the scan number.
+function startScan(saved, k, asked) {
+  if (!asked.has(k)) saved.restart(k);
+  asked.set(k, saved.gen(k));
+  return saved.gen(k);
+}
+// The worker of the song that plays now is the one used last: its lastPlayed (a count) is set to tick. A worker that has
+// part k is the one for that song. It returns whether there is one.
+function playedNow(workers, k, tick) {
+  const w = workers.find(w => w.pending.has(k));
+  if (w) w.lastPlayed = tick;
+  return !!w;
+}
+// Which worker takes a request for part k, when at most `limit` run. workers: { pending (a Set of the parts it has not finished),
+// lastPlayed (a count: higher the later the song of the worker was the one that plays) }. A worker that already has the part is
+// asked again (its new scan takes the place of the old one). Otherwise a worker with nothing left, then a new worker, and when
+// the limit is reached the worker that was played longest ago: the one that plays and the one played just before it keep
+// scanning, and the work of the other is dropped.
+function planWorker(workers, k, limit = 2) {
+  const own = workers.findIndex(w => w.pending.has(k));
+  if (own >= 0) return { action: "use", index: own };
+  const idle = workers.findIndex(w => w.pending.size === 0);
+  if (idle >= 0) return { action: "use", index: idle };
+  if (workers.length < limit) return { action: "spawn" };
+  let oldest = 0;
+  workers.forEach((w, i) => { if (w.lastPlayed < workers[oldest].lastPlayed) oldest = i; });
+  return { action: "replace", index: oldest };
+}
+// The bookkeeping of the workers that scan a tune, apart from the workers themselves: spawn() makes one (an object with
+// send(message) and stop()), or returns null when it cannot. At most `limit` run. See planWorker and playedNow.
+class ScanPool {
+  constructor(saved, spawn, limit = 2) { this.saved = saved; this.spawn = spawn; this.limit = limit; this.workers = []; this.asked = new Map(); this.count = 0; }
+  // The song k plays or was asked for: ask a worker to scan it, unless it is done or asked for. It returns whether a worker was asked.
+  want(k) {
+    playedNow(this.workers, k, ++this.count); // the worker of the song that plays is used last, and the one of the song before it is next
+    if (!scanNeeded(this.saved, k, this.asked)) return false;
+    const plan = planWorker(this.workers, k, this.limit);
+    let rec;
+    if (plan.action === "use") rec = this.workers[plan.index];
+    else {
+      if (plan.action === "replace") this.drop(this.workers[plan.index]);
+      rec = this.spawn();
+      if (rec) { rec.pending = new Map(); rec.lastPlayed = 0; this.workers.push(rec); }
+    }
+    if (!rec) return false; // a worker could not start
+    const gen = startScan(this.saved, k, this.asked);
+    rec.pending.set(k, gen); rec.lastPlayed = this.count; // pending: the songs it has not finished, and the scan of each
+    rec.send({ scan: k, gen });
+    return true;
+  }
+  // The final piece of a scan that the worker was asked for (even when the scan was let go since: the worker has no song left
+  // all the same). With no song left a worker stops.
+  finished(rec, part, gen) {
+    if (rec.pending.get(part) !== gen) return; // a piece of a scan that it was not asked for last
+    rec.pending.delete(part);
+    if (!rec.pending.size) this.retire(rec);
+  }
+  retire(rec) { rec.stop(); this.workers = this.workers.filter(w => w !== rec); }
+  // a worker that is let go: the songs it had not finished are asked for again, from the start, when they are wanted
+  drop(rec) { for (const k of rec.pending.keys()) this.asked.delete(k); this.retire(rec); }
+  stopAll() { for (const w of this.workers) w.stop(); this.workers = []; }
 }
 // Let go of the saved states of the tunes seen longest ago until all fit in limit bytes. keep (the tune on screen) stays.
 function trimSaved(owners, keep, limit) {
@@ -643,14 +738,16 @@ class Tune {
     const saved = this.saved;
     saved.begin(k);
     this.seek(p.start); this.left = 0; this.chip.frac = 0;
+    saved.reach(k, p.start);
     const every = Math.round(seconds * this.chip.clock / this.frameCycles); // calls, at the rate of this part
     let next = p.start;
     while (this.frame < end) {
       if (this.frame >= next) { saved.add(k, this.capture()); next += every; }
       if (next >= end) break; // no state is kept after the last one, and a run to the end would be for nothing
-      yield* this.runSilentSteps(Math.min(next, end), { keep: true, fast: true });
+      for (const f of this.runSilentSteps(Math.min(next, end), { keep: true, fast: true })) { saved.reach(k, this.frame); yield f; }
+      saved.reach(k, this.frame);
     }
-    saved.finish(k); // only a finished part is used by seekWarm
+    saved.finish(k); // from here on a jump can use any state of the part, and not only up to where the scan has got
   }
   // play until the frame, and throw the audio away
   // The time left over from the last call (a part of a sample) goes on to the next call, so
@@ -1289,4 +1386,4 @@ function openTune(bytes, sampleRate) {
 Tune.prototype.sliceMs = 8; // how many ms a stepped run (seekSteps, runSilentSteps) works before it gives up the thread; tests set 0
 const Player = DanePlayer;
 
-if (typeof module !== "undefined") module.exports = { SavedStates, trimSaved, chipTrace, sameChip, Player, DanePlayer, HubbardPlayer, FeilPlayer, Tune, openTune, readerFor, rowsOf, sidNote, callCycles, SID_C0, NTSC_CLOCK, SID, CPU, decodePattern, decodeHubbard, parseSid, analyzeRip, analyzeHubbard, FRAME_CYCLES, PAL_CLOCK };
+if (typeof module !== "undefined") module.exports = { SavedStates, scanNeeded, startScan, playedNow, planWorker, ScanPool, trimSaved, chipTrace, sameChip, Player, DanePlayer, HubbardPlayer, FeilPlayer, Tune, openTune, readerFor, rowsOf, sidNote, callCycles, SID_C0, NTSC_CLOCK, SID, CPU, decodePattern, decodeHubbard, parseSid, analyzeRip, analyzeHubbard, FRAME_CYCLES, PAL_CLOCK };

@@ -294,10 +294,10 @@ footer span{white-space:nowrap}
 <div id="drop" hidden><div>Drop a .sid file to open it<small>It gets the tune's own patterns when a reader knows its player, rows rebuilt from the chip when not</small></div></div>
 
 <!--COMPILED-->
-<script>
+<script data-engine>
 /*ENGINE*/
 </script>
-<script>
+<script data-engine>
 /*REBUILD*/
 </script>
 <script>
@@ -362,10 +362,117 @@ function openCompiled(t, sr) {
   if (!el || typeof RebuiltPlayer === "undefined") return null;
   try { return new RebuiltPlayer(bytesOf(t), sr, true).load(JSON.parse(el.textContent)); } catch (e) { return null; } // read it instead
 }
+// Preload: a worker, a thread of its own, reads the tune again, runs it silently and keeps its state every
+// 10 s. The page does none of that work. A jump then starts from the closest saved state of its part, and the
+// lead-in stays short. A jump uses the states up to where the scan of its part has got, and the lead-in beyond. Only the tune on screen gets a
+// worker: a new tune stops the one before.
+let preloading = null;
+const WORKER = `
+let t = null, init = null, paused = true, queue = [], busy = false, it = null, cur = -1, curGen, lastPost = 0;
+onmessage = ({ data }) => {
+  if (data.bytes) init = data;
+  else if ("paused" in data) paused = data.paused;
+  else if (Number.isInteger(data.scan)) { // the newest request goes first; gen says which scan of the song it is
+    queue = queue.filter(([k]) => k !== data.scan); // a new scan of a song takes the place of the ones before it
+    if (cur === data.scan) it = null; // and of the one that runs: its pieces would be thrown away
+    queue.push([data.scan, data.gen]);
+  }
+  else return postMessage({ failed: "a request that is not known" });
+  if (!busy) { busy = true; setTimeout(tick, 0); }
+};
+function open() { // the tune is read when the work starts, not while paused
+  const { bytes, sr, rip } = init;
+  // A tune that a reader knows opens at once. Any other comes as what the page found in it (rip): the worker
+  // never reads one again, which takes seconds and cannot be stopped.
+  t = rip ? new RebuiltPlayer(bytes, sr, true).load(JSON.parse(rip)) : readerFor(bytes, sr);
+}
+// the work goes in slices of 20 ms, so that a new message gets in between
+function tick() {
+  if (paused || !it && !queue.length) { busy = false; return; }
+  try {
+    if (!t) open();
+    if (!it) {
+      [cur, curGen] = queue.pop();
+      if (!(cur >= 0 && cur < t.rip.parts.length)) throw new Error("there is no song " + cur);
+      it = t.scanPart(cur);
+    }
+    let finished = false;
+    for (const t0 = performance.now(); performance.now() - t0 < 20 && !finished;) finished = it.next().done;
+    // The page gets what is new about every 200 ms, and keeps it: the worker lets the states go.
+    if (finished || performance.now() - lastPost >= (init.postEvery ?? 200)) {
+      const { states, upTo, done, buffers } = t.saved.takeNew(cur);
+      postMessage({ part: cur, gen: curGen, states, upTo, done }, buffers);
+      lastPost = performance.now();
+    }
+    if (finished) it = null;
+  } catch (e) { // report it, and go on with the next request (none can be done when the tune did not open)
+    it = null; if (!t) queue = [];
+    postMessage({ failed: String(e) });
+  }
+  setTimeout(tick, 0);
+}`;
+// The workers scan the songs they are asked for: the one that plays, and any one you go on to. There are at most two: a
+// song that you go on to is scanned by a second worker while the first finishes its song. The workers of the song that plays
+// and of the song played just before it keep scanning, and a third song takes the place of the worker that was played longest
+// ago (see ScanPool). A worker starts when a song is first wanted and stops when it has no song left. All of them stop while
+// the music is paused or the tab is hidden. Their saved states stay with the tune when you leave it, and the states of the
+// tunes you saw longest ago go when they take too much memory.
+const rateNow = () => ctx ? ctx.sampleRate : 48000;
+const SAVED_LIMIT = 96e6; // bytes, over all tunes
+const WORKER_LIMIT = 2;
+let preloadTimer = 0;
+function stopPreload() {
+  clearTimeout(preloadTimer);
+  if (preloading) { preloading.pool?.stopAll(); if (preloading.url) URL.revokeObjectURL(preloading.url); }
+  preloading = null;
+}
+function preload(i) {
+  stopPreload();
+  if (i !== ti || typeof Worker === "undefined") return;
+  const owner = players[i], t = TUNES[i], sr = rateNow();
+  if (!owner.saved || owner.saved.rate !== sr) owner.saved = new SavedStates(owner.rip.parts.length, sr);
+  owner.savedUsed = Date.now(); trimSaved(players, owner, SAVED_LIMIT);
+  const job = preloading = { pool: null, url: null, rip: undefined };
+  const fail = why => { if (preloading === job) { console.warn("No saved states for jumps:", why); owner.saved = null; stopPreload(); } }; // jumps keep the lead-in
+  const spawn = () => { // a worker for the pool, or null
+    let worker;
+    try {
+      if (!job.url) {
+        const src = [...document.querySelectorAll("script[data-engine]")].map(e => e.textContent).join("\n") + WORKER;
+        job.url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+      }
+      worker = new Worker(job.url);
+    } catch (e) { fail(e); return null; }
+    const rec = { worker, send: m => worker.postMessage(m), stop: () => worker.terminate() };
+    worker.onmessage = ({ data }) => {
+      if (preloading !== job || !owner.saved || !job.pool.workers.includes(rec)) return;
+      if (data.failed) fail(data.failed);
+      else if (Array.isArray(data.states) && owner.saved.has(data.part)) {
+        if (data.done) job.pool.finished(rec, data.part, data.gen); // no song left: the worker stops, whatever became of the scan
+        if (!owner.saved.isCurrent(data.part, data.gen)) return; // from a scan that was let go
+        try { owner.saved.append(data.part, data.states, data.upTo, data.done); } catch (e) { return fail(e.message); }
+        trimSaved(players, owner, SAVED_LIMIT);
+      }
+    };
+    worker.onerror = e => fail(e.message);
+    worker.onmessageerror = () => fail("a message that could not be read");
+    worker.postMessage({ paused: document.hidden || !playing }); // before the tune, so that a paused page does not read it
+    if (job.rip === undefined) job.rip = owner.rebuilt ? JSON.stringify(owner.compiled()) : null;
+    worker.postMessage({ bytes: bytesOf(t).slice(), sr, rip: job.rip });
+    return rec;
+  };
+  job.pool = new ScanPool(owner.saved, spawn, WORKER_LIMIT);
+  job.want = k => { if (preloading === job) job.pool.want(k); }; // the song k plays or was asked for
+  job.want(owner.part());
+}
+// the workers work while the music plays and the tab shows
+function syncPreload() { if (preloading?.pool) for (const rec of preloading.pool.workers) rec.send({ paused: document.hidden || !playing }); }
+document.addEventListener("visibilitychange", syncPreload);
 function loadTune(i) {
-  if (!players[i]) { const sr = ctx ? ctx.sampleRate : 48000; players[i] = openCompiled(TUNES[i], sr) || openTune(bytesOf(TUNES[i]), sr); } // the first tune, read at once
+  if (!players[i]) { const sr = rateNow(); players[i] = openCompiled(TUNES[i], sr) || openTune(bytesOf(TUNES[i]), sr); } // the first tune, read at once
   ti = i; player = players[i]; if (ctx) player.chip.setRate(ctx.sampleRate);
   parts = player.rip.parts; total = player.rip.total;
+  stopPreload(); preloadTimer = setTimeout(() => preload(i), 500); // after the tune is on screen and its first rows have played
   const t = TUNES[i];
   $("title").textContent = t.title;
   $("tunes").value = String(i);
@@ -621,7 +728,7 @@ function drawVoice(k, j, v) {
 function drawSong(s) {
   const k = s.part, p = parts[k];
   if (k !== lastPart) {
-    lastPart = k; drawn = [];
+    lastPart = k; drawn = []; if (preloading?.want) preloading.want(k); // the song that plays is scanned next
     const fx = !p.voices.length;
     $("fxnote").hidden = !fx;
     if (fx) $("fxnote").innerHTML = `<b>${player.partName} ${k + 1} has no patterns.</b> It is a 2-second hand-coded effect at $${hex(p.play, 4)} that writes the SID registers straight from tables, so only the meters above move.`;
@@ -692,7 +799,7 @@ function markKeys() {
 }
 function startSound() {
   ensureAudio();
-  if (!playing) { ctx.resume().catch(() => {}); playing = true; setIcon(); }
+  if (!playing) { ctx.resume().catch(() => {}); playing = true; setIcon(); syncPreload(); }
 }
 function sound(note, legato) {
   startSound();
@@ -1145,6 +1252,7 @@ function ensureAudio() {
   if (ctx) return;
   const AC = window.AudioContext || window.webkitAudioContext;
   ctx = new AC(); player.chip.setRate(ctx.sampleRate); makeNode();
+  if (player.saved && player.saved.rate !== ctx.sampleRate) { player.saved = null; preload(ti); } // saved states are for one sample rate
 }
 // where a song's music starts: the first call whose row on screen holds a note (Synth Sample's songs open with
 // a second of setup); a part with no patterns starts at its start. Found once per part.
@@ -1182,12 +1290,12 @@ async function toggle() {
   try {
     ensureAudio();
     // the new state counts at once: a Space pressed before the audio has caught up (say while a tune is read) toggles it back
-    if (playing) { playing = false; setIcon(); releaseAll(); await ctx.suspend(); }
+    if (playing) { playing = false; setIcon(); syncPreload(); releaseAll(); await ctx.suspend(); }
     else {
       if (stepped) { stepped = false; makeNode(); } // play from the row on screen, not the audio made before the pause
-      playing = true; setIcon(); await ctx.resume();
+      playing = true; setIcon(); syncPreload(); await ctx.resume();
     }
-  } catch (e) { $("err").textContent = "Audio could not start: " + e.message; playing = false; }
+  } catch (e) { $("err").textContent = "Audio could not start: " + e.message; playing = false; syncPreload(); }
   setIcon(); if (cur) drawFoot(cur);
 }
 
@@ -1270,13 +1378,13 @@ let busy = false;
 const nextFrame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
 async function readTune(i) {
   const t = TUNES[i], el = $("busy");
-  const compiled = openCompiled(t, ctx ? ctx.sampleRate : 48000);
+  const compiled = openCompiled(t, rateNow());
   if (compiled) { players[i] = compiled; return; }
   busy = true; $("tunes").disabled = true; releaseAll();
   $("busyWhat").textContent = t.title; el.hidden = false;
   await nextFrame(); el.classList.add("on"); await nextFrame(); // on screen before the work starts
   try {
-    const bytes = bytesOf(t), sr = ctx ? ctx.sampleRate : 48000;
+    const bytes = bytesOf(t), sr = rateNow();
     let reader = null;
     try { reader = readerFor(bytes, sr); } catch (e) { reader = null; } // a variant the reader misreads
     if (!reader) {
