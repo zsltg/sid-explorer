@@ -635,6 +635,8 @@ function trimSaved(owners, keep, limit) {
   let total = (keep.saved ? keep.saved.bytes() : 0) + others.reduce((n, o) => n + o.saved.bytes(), 0);
   while (total > limit && others.length) { const o = others.shift(); total -= o.saved.bytes(); o.saved = null; }
 }
+// run a stepped generator, with the progress that it yields (0 to 1) mapped into lo to hi
+function* scaled(steps, lo, hi) { for (const f of steps) yield lo + (hi - lo) * f; }
 class Tune {
   constructor(bytes, sampleRate = 48000, model, clock) {
     this.sid = parseSid(bytes);
@@ -658,9 +660,10 @@ class Tune {
     const parts = this.rip.parts; let k = 0;
     while (k < parts.length - 1 && parts[k + 1].start <= frame) k++;
     this.seekPart(k);
+    const from = this.frame; // each step gives up the thread with the share of the way that is done (0 to 1)
     for (let t0 = performance.now(); this.frame < frame;) {
       this.step();
-      if (performance.now() - t0 >= this.sliceMs) { yield; t0 = performance.now(); }
+      if (performance.now() - t0 >= this.sliceMs) { yield (this.frame - from) / Math.max(1, frame - from); t0 = performance.now(); }
     }
     const regs = this.chip.reg.slice(); this.chip.reset();
     for (let r = 0; r < 25; r++) this.chip.write(r, regs[r]);
@@ -706,11 +709,14 @@ class Tune {
       yield* this.runSilentSteps(frame, { keep: true, fast: true });
       return frame - x.frame;
     }
-    let lead = Math.round(seconds * this.chip.clock / (parts[k].frameCycles || this.frameCycles)), prev = null; // the call rate of this part
+    // The lead-in does not know how many passes it needs, and each pass fills half of what is left of the progress.
+    let pass = 0, lead = Math.round(seconds * this.chip.clock / (parts[k].frameCycles || this.frameCycles)), prev = null; // the call rate of this part
     for (;;) {
       lead = Math.min(lead, room);
-      yield* this.seekSteps(frame - lead);
-      yield* this.runSilentSteps(frame, { fast: true });
+      const lo = 1 - 2 ** -pass, hi = 1 - 2 ** -(pass + 1), mid = lo + (hi - lo) * 0.1; // the way to the lead is a tenth of a pass
+      yield* scaled(this.seekSteps(frame - lead), lo, mid);
+      yield* scaled(this.runSilentSteps(frame, { fast: true }), mid, hi);
+      pass++;
       const now = chipTrace(this.chip);
       if (lead >= room || prev && sameChip(prev, now) || lead >= longest * this.chip.clock / this.frameCycles) return lead; // a lead of 16 s is the most a jump waits for
       prev = now; lead *= 2;
@@ -763,7 +769,7 @@ class Tune {
     const chip = this.chip, buf = new Float32Array(1024);
     if (!keep) { this.left = 0; chip.frac = 0; }
     let left = this.left || 0;
-    const warm = Math.round(0.6 * chip.clock / this.frameCycles); // calls
+    const warm = Math.round(0.6 * chip.clock / this.frameCycles), from = this.frame; // calls
     while (this.frame < frame) {
       const light = fast && frame - this.frame > warm, sr = chip.fs / chip.os; // the rate can change while a page starts its audio
       this.step(); left += sr * (this.nextCycles || this.frameCycles) / chip.clock;
@@ -772,7 +778,7 @@ class Tune {
         if (light) chip.advance(m); else chip.render(buf, 0, m);
         left -= m;
       }
-      if (performance.now() - t0 >= this.sliceMs) { this.left = left; yield; t0 = performance.now(); }
+      if (performance.now() - t0 >= this.sliceMs) { this.left = left; yield (this.frame - from) / Math.max(1, frame - from); t0 = performance.now(); }
     }
     this.left = left;
   }

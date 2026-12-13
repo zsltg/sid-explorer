@@ -106,13 +106,12 @@ main.jm{flex:1 0 auto}
 .sbh button:hover{background:var(--play);color:var(--playink)}
 .solobar canvas{display:block;width:100%;height:84px}
 body.seeking,body.seeking *{cursor:progress}
-.seg.seeking::after{content:"";position:absolute;top:0;bottom:0;left:var(--from);width:var(--span);background:color-mix(in srgb,var(--play) 50%,transparent);pointer-events:none;animation:seekpulse .6s ease-in-out infinite alternate}
+.seg.seeking::after{content:"";position:absolute;top:0;bottom:0;left:var(--from);width:var(--span);background:linear-gradient(var(--dir,90deg),color-mix(in srgb,var(--play) 50%,transparent) var(--prog,0%),color-mix(in srgb,var(--play) 26%,transparent) var(--prog,0%));pointer-events:none}
 .seg.seeking span{z-index:1}
 #segtip{position:fixed;z-index:15;transform:translate(-50%,-50%);padding:3px 7px;border-radius:4px;background:var(--panel);color:var(--play);font:600 12px "IBM Plex Mono",monospace;letter-spacing:.08em;pointer-events:none;white-space:nowrap;box-shadow:0 -8px 24px rgba(0,0,0,.6)}
 .seg.cur:hover::before{content:"";position:absolute;top:0;bottom:0;left:var(--h,-1px);width:1px;background:var(--hc,var(--play));pointer-events:none;z-index:2}
 .seg.cur.seeking{background:linear-gradient(90deg,var(--play) var(--from),var(--have) var(--from) var(--ready,0%),var(--panel) var(--ready,0%))}
 .seg.cur.seeking span{background:linear-gradient(90deg,var(--playink) var(--from),#fff var(--from));-webkit-background-clip:text;background-clip:text}
-@keyframes seekpulse{from{opacity:.15}to{opacity:1}}
 .busy{position:fixed;inset:0;z-index:20;display:grid;place-items:center;background:rgba(0,0,0,.86);opacity:0;transition:opacity .18s ease-out}
 .busy.on{opacity:1}
 .busy.first{background:var(--bg);transition:none}
@@ -485,7 +484,7 @@ function showTime(el, ev) {
   const r = el.getBoundingClientRect(), x = Math.min(r.width, Math.max(0, ev.clientX - r.left)), tip = $("segtip");
   el.style.setProperty("--h", Math.floor(x) + "px");
   // behind the playhead (a jump back) the line lies on the orange bar, so it takes the colour of the bar that has not played
-  // (while a jump works, the solid bar stops at --from, and the stretch up to the playhead pulses over the dark part)
+  // (while a jump works, the solid bar stops at --from, and the stretch up to the playhead has the jump's tint over the dark part)
   const solid = parseFloat(el.style.getPropertyValue(el.classList.contains("seeking") ? "--from" : "--p")) || 0;
   el.style.setProperty("--hc", x < solid / 100 * r.width ? "var(--panel)" : "var(--play)");
   if (!el.classList.contains("cur") || !r.width) { tip.hidden = true; return; } // also while a jump works: a click picks a new point
@@ -1339,13 +1338,20 @@ const jump = {
     this.cancel();
     const from = el.classList.contains("cur") ? parseFloat(el.style.getPropertyValue("--p")) || 0 : 0;
     el.style.setProperty("--from", Math.min(from, to).toFixed(2) + "%"); el.style.setProperty("--span", Math.abs(to - from).toFixed(2) + "%");
+    el.style.setProperty("--dir", to < from ? "270deg" : "90deg"); // the progress goes the way of the jump: from the playhead to the point
     const tune = ti, job = this.current = { cancelled: false, before: player.capture(), el };
     queue = []; toNext = 0; // the screen does not follow the audio that was made before the click
-    el.classList.add("seeking"); document.body.classList.add("seeking");
+    el.style.setProperty("--prog", "0%"); el.classList.add("seeking"); document.body.classList.add("seeking");
     try {
       await nextFrame();
       const steps = player.seekWarmSteps(frame);
-      while (!job.cancelled && !steps.next().done) await new Promise(r => setTimeout(r)); // the page takes its events here
+      for (;;) {
+        if (job.cancelled) break;
+        const step = steps.next();
+        if (step.done) break;
+        el.style.setProperty("--prog", (100 * step.value).toFixed(1) + "%"); // the share of the work that is done
+        await new Promise(r => setTimeout(r)); // the page takes its events here
+      }
       if (!job.cancelled) arrive();
     } catch (e) {
       this.cancel(job);

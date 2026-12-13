@@ -61,6 +61,22 @@ test("the light run keeps everything but the output filter, at other sample rate
   }
 });
 
+test("a jump reports its progress: from 0 towards 1, and never back", () => {
+  const t = open("Commando.sid"), p = t.rip.parts[0], target = p.start + p.frames - 50;
+  t.sliceMs = 0;
+  const progress = () => { const seen = []; const it = t.seekWarmSteps(target, 2, Infinity); for (let r = it.next(); !r.done; r = it.next()) seen.push(r.value); return seen; };
+  const check = (seen, what) => {
+    assert.ok(seen.length > 5, `${what}: many steps`);
+    assert.ok(seen.every(f => f >= 0 && f <= 1), `${what}: in 0 to 1`);
+    assert.ok(seen.every((f, i) => i === 0 || f >= seen[i - 1]), `${what}: never back`);
+    assert.ok(seen[seen.length - 1] > 0.5, `${what}: it ends well on its way`);
+  };
+  t.saved = null; check(progress(), "a lead-in (several passes)");
+  for (const _ of t.scanPart(0, 10)); // states every 10 s
+  const fromState = progress(); check(fromState, "from a saved state");
+  assert.ok(fromState[fromState.length - 1] > 0.9, "from a saved state it is one run, to the point");
+});
+
 test("a jump without saved states stops at the longest lead", () => {
   const t = open("Commando.sid"), p = t.rip.parts[0], target = p.start + p.frames - 50, calls = seconds => Math.round(seconds * t.chip.clock / t.frameCycles);
   const lead = t.seekWarm(target, 2, 3); // a lead of 2 s, then 4 s: it stops there
